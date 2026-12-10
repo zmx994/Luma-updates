@@ -19,6 +19,28 @@ $root = Join-Path ([IO.Path]::GetTempPath()) ('luma-controls-smoke-' + [Guid]::N
 
 function Assert([bool]$value, [string]$message) { if (-not $value) { throw $message } }
 function Passed([string]$name) { $script:passed++; $script:checks.Add($name); Write-Host ('PASS ' + $name) }
+function Start-NativeWorker([string]$executable) {
+  $start = New-Object Diagnostics.ProcessStartInfo
+  $start.FileName = [IO.Path]::GetFullPath($executable)
+  $start.UseShellExecute = $false
+  $start.CreateNoWindow = $true
+  $start.RedirectStandardInput = $true
+  $start.RedirectStandardOutput = $true
+  $start.RedirectStandardError = $true
+  $utf8 = [Text.UTF8Encoding]::new($false)
+  $start.StandardOutputEncoding = $utf8
+  $start.StandardErrorEncoding = $utf8
+  # Framework Process.Start creates an AutoFlush writer from Console.InputEncoding
+  # and can emit its BOM before the first request. Capture an explicit no-BOM
+  # encoding for that writer, then restore the harness console immediately.
+  $previousInputEncoding = [Console]::InputEncoding
+  try {
+    [Console]::InputEncoding = $utf8
+    if ($null -ne $start.PSObject.Properties['StandardInputEncoding']) { $start.StandardInputEncoding = $utf8 }
+    return [Diagnostics.Process]::Start($start)
+  }
+  finally { [Console]::InputEncoding = $previousInputEncoding }
+}
 function Report([bool]$success, [string]$failure = '') {
   $value = @{ success = $success; passed = $script:passed; checks = @($script:checks);
     helperSha256 = $ExpectedSha256; helperVersion = '1.2.0'; audioWriteTested = $script:audioAvailable; error = $failure }
@@ -28,13 +50,23 @@ function Ask([string]$operation, [hashtable]$fields = @{}) {
   $script:sequence++
   $request = @{ id = $script:sequence; op = $operation }
   foreach ($key in $fields.Keys) { $request[$key] = $fields[$key] }
-  $script:worker.StandardInput.WriteLine(($request | ConvertTo-Json -Compress))
-  $script:worker.StandardInput.Flush()
+  # .NET Framework's redirected StreamWriter may inherit a UTF-8 BOM from
+  # Windows PowerShell's console encoding. The protocol is UTF-8 JSON lines,
+  # so write exact bytes without that preamble (as the production Node pipe does).
+  $json = $request | ConvertTo-Json -Compress
+  $bytes = [Text.UTF8Encoding]::new($false).GetBytes($json + "`n")
+  $inputStream = $script:worker.StandardInput.BaseStream
+  $inputStream.Write($bytes, 0, $bytes.Length)
+  $inputStream.Flush()
   $read = $script:worker.StandardOutput.ReadLineAsync()
   if (-not $read.Wait(5000)) { throw ('Native query timeout: ' + $operation) }
   if ($null -eq $read.Result) { throw 'Native helper closed its response stream' }
   $reply = $read.Result | ConvertFrom-Json
-  Assert ($reply.id -eq $script:sequence) 'Native response ID mismatch'
+  if ($reply.id -ne $script:sequence) {
+    $bounded = [string]$read.Result
+    if ($bounded.Length -gt 512) { $bounded = $bounded.Substring(0, 512) }
+    throw ('Native response ID mismatch for ' + $operation + '; expected ' + $script:sequence + '; reply ' + $bounded)
+  }
   return $reply
 }
 function Call([string]$operation, [hashtable]$fields = @{}) {
@@ -110,14 +142,7 @@ public static class LumaWindowFixture {
   $steamExe = Join-Path $root 'Steam.exe'
   [IO.File]::Copy($stub, $steamExe)
 
-  $start = New-Object Diagnostics.ProcessStartInfo
-  $start.FileName = [IO.Path]::GetFullPath($Helper)
-  $start.UseShellExecute = $false
-  $start.CreateNoWindow = $true
-  $start.RedirectStandardInput = $true
-  $start.RedirectStandardOutput = $true
-  $start.RedirectStandardError = $true
-  $script:worker = [Diagnostics.Process]::Start($start)
+  $script:worker = Start-NativeWorker $Helper
   $hello = Call 'hello'
   Assert ($hello.version -eq '1.2.0' -and $hello.platform -eq 'windows' -and $hello.arch -eq 'x86_64') 'Unexpected helper identity'
   Passed 'exact PE starts with native controls protocol'
