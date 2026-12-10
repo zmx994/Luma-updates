@@ -195,6 +195,13 @@ function Assert-Restart([object]$f) {
 function Assert-Clean([object]$f) {
   Assert-True (-not [IO.File]::Exists($f.Replacement)) 'Prepared replacement was left behind.'
 }
+function Assert-NoRestart([object]$f) {
+  # A mistakenly launched probe may write its marker just after the helper exits.
+  Start-Sleep -Milliseconds 350
+  Assert-True (-not [IO.File]::Exists($f.Marker)) 'An install-on-exit transaction unexpectedly reopened the application.'
+  $released = [IO.File]::Open((Join-Path $f.Resources '.luma-update.lock'), [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+  $released.Dispose()
+}
 function Remove-Fixture([object]$f) {
   if ($null -ne $f.HeldLock) { $f.HeldLock.Dispose(); $f.HeldLock = $null }
   Write-Text (Join-Path $f.JobDir 'cancel') 'cancel'
@@ -250,6 +257,37 @@ try {
     Assert-True (-not $f.Parent.HasExited) 'Cancellation terminated parent.'
     Assert-True (-not [IO.File]::Exists($f.Marker)) 'Cancellation restarted a live parent.'
     Assert-Clean $f
+  }
+  Run-Case 'restart false installs after natural parent exit without reopening' {
+    param($f)
+    $f.Job.restart = $false
+    Start-Worker $f; Wait-Ready $f
+    Assert-True (Same-Bytes $f.Target $original) 'No-restart preflight changed the live archive.'
+    Commit $f; Start-Sleep -Milliseconds 250
+    Assert-True (-not $f.Parent.HasExited) 'No-restart updater terminated its parent.'
+    Assert-True (Same-Bytes $f.Target $original) 'No-restart archive changed before parent exit.'
+    Exit-Parent $f
+    $reply = Finish-Worker $f
+    Assert-True ($reply.status -eq 'installed') ('No-restart install failed: ' + ($reply | ConvertTo-Json -Compress -Depth 6))
+    Assert-True (Same-Bytes $f.Target $updated) 'No-restart updated bytes were not installed.'
+    Assert-True (Same-Bytes $f.Backup $original) 'No-restart original backup differs.'
+    Assert-NoRestart $f; Assert-Clean $f
+  }
+  Run-Case 'restart false preserves original after real replacement denial without recovery restart' {
+    param($f)
+    $f.Job.restart = $false
+    Start-Worker $f; Wait-Ready $f
+    # Permit native hash reads, but deny the DELETE sharing ReplaceFile requires.
+    # This exercises the real replacement/recovery path rather than a preflight error.
+    $f.HeldLock = [IO.File]::Open($f.Target, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    Commit $f; Exit-Parent $f
+    Assert-Error $f @('replacement-failed')
+    $reply = Read-Reply $f 'result.json'
+    Assert-True ($reply.details.phase -eq 'replace') 'Replacement denial did not reach the replacement phase.'
+    Assert-True ($reply.details.reason -eq 'replace-failed') 'Replacement denial had an unexpected reason.'
+    Assert-True (Same-Bytes $f.Target $original) 'Failed no-restart replacement did not preserve verified original bytes.'
+    $f.HeldLock.Dispose(); $f.HeldLock = $null
+    Assert-NoRestart $f; Assert-Clean $f
   }
   Run-Case 'corrupted staged payload fails before ready' {
     param($f)

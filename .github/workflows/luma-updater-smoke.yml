@@ -1,7 +1,7 @@
-name: Luma native updater smoke
+name: Luma native Windows smoke
 
-# Draft only: place this file in .github/workflows/ and the harness/verified
-# helper text in smoke/. This workflow never publishes a release or app source.
+# This isolated test branch runs the exact verified helper.
+# The workflow never publishes a release or private application source.
 on:
   workflow_dispatch:
     inputs:
@@ -18,6 +18,7 @@ on:
     paths:
       - .github/workflows/luma-updater-smoke.yml
       - smoke/windows-updater-smoke.ps1
+      - smoke/windows-native-controls-smoke.ps1
       - smoke/luma-native.exe.b64
       - smoke/luma-native.sha256
 
@@ -69,11 +70,19 @@ jobs:
           $expected = ([IO.File]::ReadAllText((Join-Path $PWD 'smoke/luma-native.sha256'))).Trim()
           & ./smoke/windows-updater-smoke.ps1 -HelperPath (Join-Path $env:RUNNER_TEMP 'luma-native.exe') -ExpectedSha256 $expected -ReportPath (Join-Path $PWD 'updater-windows-smoke-results.json')
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Exercise real Windows audio and game-window controls
+        shell: powershell
+        run: |
+          $expected = ([IO.File]::ReadAllText((Join-Path $PWD 'smoke/luma-native.sha256'))).Trim()
+          & ./smoke/windows-native-controls-smoke.ps1 -Helper (Join-Path $env:RUNNER_TEMP 'luma-native.exe') -ExpectedSha256 $expected -ReportPath (Join-Path $PWD 'controls-windows-smoke-results.json')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Preserve bounded test report
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: windows-updater-smoke-results
-          path: updater-windows-smoke-results.json
+          path: |
+            updater-windows-smoke-results.json
+            controls-windows-smoke-results.json
           if-no-files-found: warn
           retention-days: 7
