@@ -1,0 +1,79 @@
+name: Luma native updater smoke
+
+# Draft only: place this file in .github/workflows/ and the harness/verified
+# helper text in smoke/. This workflow never publishes a release or app source.
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Optional existing release tag containing luma-native.exe; blank uses committed base64 bytes
+        required: false
+        type: string
+      expected_sha256:
+        description: Optional independent SHA256; must match smoke/luma-native.sha256
+        required: false
+        type: string
+  push:
+    branches: [luma-updater-smoke]
+    paths:
+      - .github/workflows/luma-updater-smoke.yml
+      - smoke/windows-updater-smoke.ps1
+      - smoke/luma-native.exe.b64
+      - smoke/luma-native.sha256
+
+permissions:
+  contents: read
+
+concurrency:
+  group: luma-native-updater-smoke-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  smoke:
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - name: Checkout only smoke inputs
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: smoke
+      - name: Recover and verify the exact release helper
+        shell: powershell
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          EXPECTED_SHA256: ${{ inputs.expected_sha256 }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $expected = ([IO.File]::ReadAllText((Join-Path $PWD 'smoke/luma-native.sha256'))).Trim().ToLowerInvariant()
+          if ($expected -notmatch '^[a-f0-9]{64}$') { throw 'Invalid expected SHA256 file.' }
+          if ($env:EXPECTED_SHA256 -and $env:EXPECTED_SHA256.ToLowerInvariant() -ne $expected) { throw 'Independent SHA256 does not match committed helper digest.' }
+          $exe = Join-Path $env:RUNNER_TEMP 'luma-native.exe'
+          if ($env:RELEASE_TAG) {
+            if ($env:RELEASE_TAG -notmatch '^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,127}$') { throw 'Invalid release tag.' }
+            & gh release download $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY --pattern luma-native.exe --dir $env:RUNNER_TEMP --clobber
+            if ($LASTEXITCODE -ne 0) { throw 'Release asset download failed.' }
+          } else {
+            $base64 = [IO.File]::ReadAllText((Join-Path $PWD 'smoke/luma-native.exe.b64'))
+            if ($base64.Length -gt 1000000) { throw 'Smoke binary input exceeds its explicit bound.' }
+            $bytes = [Convert]::FromBase64String($base64)
+            [IO.File]::WriteAllBytes($exe, $bytes)
+          }
+          $actual = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) { throw 'Recovered executable differs from the frozen release helper.' }
+          Write-Host ('Verified exact helper SHA256: ' + $actual)
+      - name: Exercise real Windows update transactions
+        shell: powershell
+        run: |
+          $expected = ([IO.File]::ReadAllText((Join-Path $PWD 'smoke/luma-native.sha256'))).Trim()
+          & ./smoke/windows-updater-smoke.ps1 -HelperPath (Join-Path $env:RUNNER_TEMP 'luma-native.exe') -ExpectedSha256 $expected -ReportPath (Join-Path $PWD 'updater-windows-smoke-results.json')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Preserve bounded test report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-updater-smoke-results
+          path: updater-windows-smoke-results.json
+          if-no-files-found: warn
+          retention-days: 7
