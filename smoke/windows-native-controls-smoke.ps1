@@ -12,6 +12,7 @@ $script:passed = 0
 $script:audioAvailable = $false
 $script:checks = New-Object System.Collections.Generic.List[string]
 $script:worker = $null
+$script:lastReply = ''
 $originalAudio = $null
 $probes = New-Object System.Collections.Generic.List[object]
 $root = Join-Path ([IO.Path]::GetTempPath()) ('luma-controls-smoke-' + [Guid]::NewGuid().ToString('N'))
@@ -61,6 +62,7 @@ function Ask([string]$operation, [hashtable]$fields = @{}) {
   $read = $script:worker.StandardOutput.ReadLineAsync()
   if (-not $read.Wait(5000)) { throw ('Native query timeout: ' + $operation) }
   if ($null -eq $read.Result) { throw 'Native helper closed its response stream' }
+  $script:lastReply = [string]$read.Result
   $reply = $read.Result | ConvertFrom-Json
   if ($reply.id -ne $script:sequence) {
     $bounded = [string]$read.Result
@@ -74,13 +76,15 @@ function Call([string]$operation, [hashtable]$fields = @{}) {
   Assert ($reply.ok -eq $true) ('Native operation failed: ' + $operation + ' ' + ($reply | ConvertTo-Json -Compress))
   return $reply.result
 }
-function Wait-Condition([scriptblock]$condition, [int]$milliseconds = 5000) {
+function Wait-Condition([scriptblock]$condition, [int]$milliseconds = 5000, [string]$label = 'fixture condition') {
   $until = [DateTime]::UtcNow.AddMilliseconds($milliseconds)
   do {
     if (& $condition) { return }
     Start-Sleep -Milliseconds 50
   } while ([DateTime]::UtcNow -lt $until)
-  throw 'Fixture condition timed out'
+  $bounded = [string]$script:lastReply
+  if ($bounded.Length -gt 512) { $bounded = $bounded.Substring(0, 512) }
+  throw ($label + ' timed out; last native reply: ' + $bounded)
 }
 function Start-Probe([string]$executable, [string]$signals) {
   [IO.Directory]::CreateDirectory($signals) | Out-Null
@@ -90,10 +94,19 @@ function Start-Probe([string]$executable, [string]$signals) {
   $start.EnvironmentVariables['LUMA_WINDOW_SMOKE_SIGNALS'] = $signals
   $process = [Diagnostics.Process]::Start($start)
   $probes.Add(@{ process = $process; signals = $signals })
-  Wait-Condition { [IO.File]::Exists((Join-Path $signals 'ready')) }
+  Wait-Condition { [IO.File]::Exists((Join-Path $signals 'ready')) } -label 'fixture window ready'
   return $process
 }
-function Signal([string]$directory, [string]$name) { [IO.File]::WriteAllText((Join-Path $directory $name), '1') }
+function Signal([string]$directory, [string]$name) {
+  $file = Join-Path $directory $name
+  [IO.File]::WriteAllText($file, '1')
+  # The native focus test can restore the window before the fixture sees our
+  # restore command. Await command consumption, so a following hide cannot be
+  # undone by an older restore in the same timer tick.
+  if ($name -ne 'exit') {
+    Wait-Condition { -not [IO.File]::Exists($file) } -label ('fixture completes ' + $name)
+  }
+}
 
 try {
   Assert ((Get-FileHash -LiteralPath $Helper -Algorithm SHA256).Hash.ToLowerInvariant() -eq $ExpectedSha256.ToLowerInvariant()) 'Exact helper SHA-256 mismatch'
@@ -125,11 +138,11 @@ public static class LumaWindowFixture {
       string file = Path.Combine(signals, "exit");
       if (File.Exists(file)) { window.Close(); return; }
       file = Path.Combine(signals, "minimize");
-      if (File.Exists(file)) { File.Delete(file); window.WindowState = FormWindowState.Minimized; }
+      if (File.Exists(file)) { window.WindowState = FormWindowState.Minimized; File.Delete(file); }
       file = Path.Combine(signals, "hide");
-      if (File.Exists(file)) { File.Delete(file); window.Hide(); }
+      if (File.Exists(file)) { window.Hide(); File.Delete(file); }
       file = Path.Combine(signals, "restore");
-      if (File.Exists(file)) { File.Delete(file); window.Show(); window.WindowState = FormWindowState.Normal; }
+      if (File.Exists(file)) { window.Show(); window.WindowState = FormWindowState.Normal; File.Delete(file); }
     };
     timer.Start(); Application.Run(window); timer.Dispose(); window.Dispose();
   }
@@ -185,7 +198,7 @@ public static class LumaWindowFixture {
   Wait-Condition {
     $script:found = Call 'game-window-find' @{ path = $gameRoot; sessionId = 'smoke-game' }
     $script:found.found -and $script:found.pid -eq $game.Id
-  }
+  } -label 'actual game window found'
   Assert ($script:found.token -match '^gw-[a-f0-9]{32}$') 'Missing opaque window capability'
   $wrong = Call 'game-window-focus' @{ token = $script:found.token; sessionId = 'wrong-session' }
   Assert (-not $wrong.focused -and $wrong.reason -eq 'stale-target') 'Window token crossed launch sessions'
@@ -195,7 +208,7 @@ public static class LumaWindowFixture {
   Wait-Condition {
     $script:found = Call 'game-window-find' @{ path = $gameRoot; sessionId = 'smoke-game' }
     $script:found.found -and $script:found.minimized
-  }
+  } -label 'minimized game remains found'
   Assert (-not $script:found.visible) 'Minimized window was reported visibly ready'
   $focus = Call 'game-window-focus' @{ token = $script:found.token; sessionId = 'smoke-game' }
   Assert ($focus.focused -eq ([LumaForegroundSmoke]::Pid() -eq [uint32]$game.Id)) 'Focus result differs from actual foreground process'
@@ -207,19 +220,19 @@ public static class LumaWindowFixture {
   Wait-Condition {
     $script:found = Call 'game-window-find' @{ path = $gameRoot; sessionId = 'smoke-game' }
     $script:found.found -and $script:found.visible
-  }
+  } -label 'fixture restored before hidden-window check'
   Signal $gameSignals 'hide'
   Wait-Condition {
     $result = Call 'game-window-find' @{ path = $gameRoot; sessionId = 'smoke-game' }
     (-not $result.found) -and $result.reason -eq 'target-unavailable'
-  }
+  } -label 'hidden known game remains unavailable rather than closed'
   Passed 'hidden known game is not mistaken for a closed game'
 
   Signal $gameSignals 'restore'
   Wait-Condition {
     $script:found = Call 'game-window-find' @{ path = $gameRoot; sessionId = 'smoke-game' }
     $script:found.found -and $script:found.visible
-  }
+  } -label 'fixture restored before capability-expiry check'
   $expiredToken = $script:found.token
   Start-Sleep -Milliseconds 5150
   $expired = Call 'game-window-focus' @{ token = $expiredToken; sessionId = 'smoke-game' }
